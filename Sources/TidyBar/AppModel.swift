@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import SwiftUI
 import ServiceManagement
 import TidyBarCore
@@ -13,6 +14,7 @@ struct SelectableApp: Identifiable {
 
 @MainActor
 final class AppModel: ObservableObject {
+    private let diagnostics = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.tidybar.app", category: "visibility")
     let usesNative = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
     @Published private(set) var isHidden = false
     @Published private(set) var wantsHidden = false
@@ -49,7 +51,7 @@ final class AppModel: ObservableObject {
     private let native = NativeVisibilityCoordinator(backend: NativeMenuBarBackend())
     private var policy = VisibilityPolicy()
     private var timer: Timer?
-    private var activationTimeout: Timer?
+    private var inventoryRefreshTimer: Timer?
     private var trialTimer: Timer?
     private var settingsOpen = false
     private var runningObservation: NSKeyValueObservation?
@@ -70,6 +72,14 @@ final class AppModel: ObservableObject {
         knownNames = defaults.dictionary(forKey: "knownAppNamesV1") as? [String: String] ?? [:]
         hiddenBundleIDs.remove(own)
         native.onChange = { [weak self] state in self?.nativeChanged(state) }
+        native.onDiagnostic = { [weak self] diagnostic in
+            guard let self else { return }
+            if let elapsed = diagnostic.elapsedMilliseconds {
+                self.diagnostics.notice("request=\(diagnostic.request) event=\(diagnostic.event, privacy: .public) elapsed_ms=\(elapsed)")
+            } else {
+                self.diagnostics.notice("request=\(diagnostic.request) event=\(diagnostic.event, privacy: .public)")
+            }
+        }
         refreshApplications()
         refreshLoginStatus()
         // KVO catches agent launches that don't emit ordinary launch events.
@@ -80,6 +90,7 @@ final class AppModel: ObservableObject {
             workspaceObservers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self else { return }
+                    self.diagnostics.notice("event=workspace.\(name == NSWorkspace.didWakeNotification ? "wake" : "space_changed", privacy: .public)")
                     self.refreshApplications()
                     // An explicit reveal after wake/space change avoids a stale
                     // system restriction spanning an untested session change.
@@ -115,7 +126,11 @@ final class AppModel: ObservableObject {
             visibilityError = nil
             onVisibilityChange?(isHidden)
         }
-        if wantsHidden { applyNative() }
+        if wantsHidden {
+            inventoryRefreshTimer?.invalidate()
+            inventoryRefreshTimer = nil
+            applyNative()
+        }
     }
 
     func refreshApplications() {
@@ -141,14 +156,29 @@ final class AppModel: ObservableObject {
                                  applicationPath: app?.bundleURL?.path)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         defaults.set(knownNames, forKey: "knownAppNamesV1")
-        if usesNative && wantsHidden && changed { applyNative() }
+        if usesNative && wantsHidden && changed { scheduleNativeInventoryRefresh() }
+    }
+
+    private func scheduleNativeInventoryRefresh() {
+        inventoryRefreshTimer?.invalidate()
+        inventoryRefreshTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.inventoryRefreshTimer = nil
+                guard self.wantsHidden else { return }
+                self.applyNative()
+            }
+        }
     }
 
     func toggle() { setHidden(!(usesNative ? wantsHidden : isHidden)) }
 
     func setHidden(_ hidden: Bool) {
+        diagnostics.notice("event=intent.\(hidden ? "hide" : "reveal", privacy: .public)")
         timer?.invalidate()
         timer = nil
+        inventoryRefreshTimer?.invalidate()
+        inventoryRefreshTimer = nil
         if usesNative {
             wantsHidden = hidden
             if hidden { applyNative() }
@@ -205,7 +235,10 @@ final class AppModel: ObservableObject {
     }
 
     private func refuse(_ message: String) {
+        diagnostics.notice("event=request.refused")
         wantsHidden = false
+        inventoryRefreshTimer?.invalidate()
+        inventoryRefreshTimer = nil
         native.reveal()
         if case .failed(let error) = nativeState { visibilityError = error }
         else { visibilityError = message }
@@ -217,8 +250,6 @@ final class AppModel: ObservableObject {
     }
 
     private func nativeChanged(_ state: NativeVisibilityState) {
-        activationTimeout?.invalidate()
-        activationTimeout = nil
         nativeState = state
         isHidden = state == .active
         visibilityError = nil
@@ -228,12 +259,6 @@ final class AppModel: ObservableObject {
             trialTimer?.invalidate()
             trialTimer = nil
             trialActive = false
-        }
-        if state == .preparing {
-            let ticket = native.revision
-            activationTimeout = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self] _ in
-                Task { @MainActor in self?.native.timeout(ticket: ticket) }
-            }
         }
         policy.setHidden(isHidden)
         onVisibilityChange?(isHidden)
@@ -262,7 +287,7 @@ final class AppModel: ObservableObject {
     func shutdown() {
         native.onChange = nil
         timer?.invalidate()
-        activationTimeout?.invalidate()
+        inventoryRefreshTimer?.invalidate()
         trialTimer?.invalidate()
         runningObservation?.invalidate()
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }

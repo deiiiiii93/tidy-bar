@@ -72,6 +72,16 @@ To run the test suite:
 
 Tests cover visibility request acknowledgement, cancellation, late completion, timeouts, restoration and retry, app-list refresh, auto-hide policy, and legacy spacer layout. They do not prove physical compositor behavior.
 
+### Diagnostics
+
+Tidy Bar records request IDs, state transitions, callback timing, timeouts, and wake/Space/display changes in macOS Unified Logging. It does not log the selected-app list. To collect the last hour of visibility diagnostics:
+
+```sh
+/usr/bin/log show --last 1h --style compact --info --predicate 'subsystem == "com.tidybar.app" AND category == "visibility"'
+```
+
+Allowlist updates on an active restriction reuse the same lease in place (`request.retargeted` followed by `request.activation_sent` and `callback.succeeded`); they do not invalidate the active assertion. Initial requests that never receive a callback time out after 10 seconds (`timeout.fired`); a timeout during an in-place update keeps the already-confirmed assertion active and reconciles when its callback arrives. For a suspected timeout, retain the complete request sequence before restarting the app.
+
 ## Privacy
 
 - No accounts, telemetry, network requests, or remote package dependencies.

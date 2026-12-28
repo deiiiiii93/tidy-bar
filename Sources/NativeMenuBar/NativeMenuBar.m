@@ -24,7 +24,6 @@ static BOOL TBMethodMatches(Class cls, SEL selector, unsigned int arguments,
 @implementation TBMenuBarSession {
     id _assertion;
     BOOL _cancelled;
-    BOOL _started;
 }
 
 + (NSString *)unavailableReason {
@@ -46,11 +45,10 @@ static BOOL TBMethodMatches(Class cls, SEL selector, unsigned int arguments,
                     completion:(void (^)(NSError *))completion {
     NSAssert(NSThread.isMainThread, @"Visibility must be changed on the main thread");
     NSString *reason = [TBMenuBarSession unavailableReason];
-    if (reason || _cancelled || _started) {
-        completion(TBError(reason ?: @"This visibility request was cancelled or already started."));
+    if (reason || _cancelled) {
+        completion(TBError(reason ?: @"This visibility request was cancelled."));
         return;
     }
-    _started = YES;
     @try {
         // MBSystemItemIdentifier.allCases was enumerated from the installed
         // macOS 27.0 framework: raw values 0...8, not bit flags. Keep all nine.
@@ -61,18 +59,21 @@ static BOOL TBMethodMatches(Class cls, SEL selector, unsigned int arguments,
         id config = ((id (*)(id, SEL, id, id))objc_msgSend)(
             [configClass alloc], NSSelectorFromString(@"initWithAllowedSystemItems:allowedBundleIdentifiers:"),
             systemItems, [bundles copy]);
-        _assertion = [[NSClassFromString(@"MBAssessmentModeAssertion") alloc] init];
+        if (!_assertion) {
+            _assertion = [[NSClassFromString(@"MBAssessmentModeAssertion") alloc] init];
+        }
         if (!config || !_assertion) {
             completion(TBError(@"macOS could not create a visibility request."));
             return;
         }
+        id assertion = _assertion;
         __weak TBMenuBarSession *weakSelf = self;
         ((void (*)(id, SEL, id, void (^)(NSError *)))objc_msgSend)(
-            _assertion, NSSelectorFromString(@"activateWithConfiguration:completionHandler:"), config,
+            assertion, NSSelectorFromString(@"activateWithConfiguration:completionHandler:"), config,
             ^(NSError *error) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     TBMenuBarSession *session = weakSelf;
-                    if (!session || session->_cancelled) {
+                    if (!session || session->_cancelled || session->_assertion != assertion) {
                         completion(TBError(@"Visibility request cancelled."));
                     } else {
                         completion(error);

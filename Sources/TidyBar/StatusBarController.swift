@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import TidyBarCore
 
 @MainActor
@@ -7,6 +8,7 @@ final class StatusBarController: NSObject {
     private let control: NSStatusItem
     private var divider: NSStatusItem?
     private var screenObserver: NSObjectProtocol?
+    private let diagnostics = Logger(subsystem: Bundle.main.bundleIdentifier ?? "com.tidybar.app", category: "visibility")
     var onOpenSettings: (() -> Void)?
 
     init(model: AppModel) {
@@ -32,6 +34,7 @@ final class StatusBarController: NSObject {
         model.onVisibilityChange = { [weak self] hidden in self?.apply(hidden: hidden) }
         apply(hidden: false)
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.diagnostics.notice("event=screen_parameters_changed")
             Task { @MainActor in self?.model.setHidden(false) }
         }
     }
