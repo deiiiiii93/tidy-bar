@@ -4,6 +4,9 @@ import SwiftUI
 @main
 struct TidyBarApp {
     @MainActor static func main() {
+        if CommandLine.arguments.dropFirst() == [NativeVisibilityWorker.argument] {
+            NativeVisibilityWorker.run()
+        }
         if CommandLine.arguments.contains("--export-icon") {
             exportIcon()
             return

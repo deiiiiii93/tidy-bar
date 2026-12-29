@@ -4,11 +4,17 @@ public struct VisibilityPolicy: Sendable {
     public private(set) var revision: UInt64 = 0
     public private(set) var delay = 0
     public private(set) var suspended = false
+    public private(set) var staysExpanded = false
 
     public init() {}
 
     public mutating func setHidden(_ hidden: Bool) {
         isHidden = hidden
+        revision &+= 1
+    }
+
+    public mutating func setStaysExpanded(_ pinned: Bool) {
+        staysExpanded = pinned
         revision &+= 1
     }
 
@@ -19,7 +25,7 @@ public struct VisibilityPolicy: Sendable {
     }
 
     public var timerTicket: UInt64? {
-        !isHidden && !suspended && delay > 0 ? revision : nil
+        !isHidden && !suspended && !staysExpanded && delay > 0 ? revision : nil
     }
 
     @discardableResult

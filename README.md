@@ -27,7 +27,7 @@ To use it:
 2. Turn on **Use native hiding · experimental**.
 3. Search for apps and select **Hide** beside the ones you want to tuck away.
 4. Choose **Try for 10 seconds** or **Hide selected apps**.
-5. Click your animal, press **Option–Command–B**, or choose **Show everything** to restore the menu bar.
+5. Choose **Show everything** to keep the menu bar expanded until you hide it again. A click on your animal or **Option–Command–B** still uses your auto-hide delay.
 
 Native hiding is off by default during migration. Existing auto-hide, login-startup, and hide-at-launch preferences are preserved, but apps are not selected automatically. Auto-hide pauses while Settings is open.
 
@@ -80,7 +80,9 @@ Tidy Bar records request IDs, state transitions, callback timing, timeouts, and 
 /usr/bin/log show --last 1h --style compact --info --predicate 'subsystem == "com.tidybar.app" AND category == "visibility"'
 ```
 
-Allowlist updates on an active restriction reuse the same lease in place (`request.retargeted` followed by `request.activation_sent` and `callback.succeeded`); they do not invalidate the active assertion. Initial requests that never receive a callback time out after 10 seconds (`timeout.fired`); a timeout during an in-place update keeps the already-confirmed assertion active and reconciles when its callback arrives. For a suspected timeout, retain the complete request sequence before restarting the app.
+Allowlist updates reuse the same assertion in a short-lived helper process (`request.retargeted`, `request.activation_sent`, `callback.succeeded`). Revealing stops that helper (`reveal.activation_sent`, `reveal.succeeded`); macOS 27.2.1 can leave icons hidden if Tidy Bar only invalidates or reconfigures the assertion.
+
+The watchdog fires after 10 seconds (`timeout.fired`). An initial hide timeout requests unrestricted visibility. An allowlist update timeout keeps the last confirmed restriction and reconciles when its callback arrives. A restore timeout reports an error and allows a retry. For a suspected timeout, retain the complete request sequence before restarting the app.
 
 ## Privacy
 

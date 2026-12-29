@@ -69,7 +69,8 @@ final class StatusBarController: NSObject {
         title.isEnabled = false
         menu.addItem(title)
         menu.addItem(.separator())
-        let toggle = NSMenuItem(title: model.wantsHidden ? "Show everything" : "Hide selected apps", action: #selector(toggleFromMenu), keyEquivalent: "b")
+        let showAll = model.wantsHidden || model.visibilityError != nil
+        let toggle = NSMenuItem(title: showAll ? "Show everything" : "Hide selected apps", action: showAll ? #selector(showEverything) : #selector(toggleFromMenu), keyEquivalent: "b")
         toggle.keyEquivalentModifierMask = [.command, .option]
         toggle.target = self
         menu.addItem(toggle)
@@ -91,6 +92,7 @@ final class StatusBarController: NSObject {
     }
 
     @objc private func toggleFromMenu() { model.toggle() }
+    @objc private func showEverything() { model.showEverything() }
     @objc private func tryHiding() { model.runTrial() }
     @objc private func openSettings() { onOpenSettings?() }
     @objc private func quitApp() { NSApp.terminate(nil) }

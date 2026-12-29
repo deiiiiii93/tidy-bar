@@ -9,6 +9,7 @@ public enum NativeVisibilityPlan {
 
 public enum NativeVisibilityState: Equatable, Sendable {
     case expanded
+    case restoring
     case preparing
     /// macOS accepted the request. Physical icon visibility is a separate check.
     case active
@@ -28,7 +29,7 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
 }
 
 @MainActor public protocol VisibilityLease: AnyObject {
-    func activate(allowing: [String], completion: @escaping @MainActor (String?) -> Void)
+    func activate(allowing: [String]?, completion: @escaping @MainActor (String?) -> Void)
     func invalidate() -> String?
 }
 
@@ -37,9 +38,8 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
     func makeLease() -> any VisibilityLease
 }
 
-/// Owns the active lease. Allowlist changes update it in place without tearing
-/// it down. Reveal invalidates the lease immediately, even if macOS never calls
-/// its completion handler.
+/// Owns the lease. A nil allowlist cancels any pending restriction and restores
+/// unrestricted visibility before acknowledging completion.
 @MainActor public final class NativeVisibilityCoordinator {
     public static let defaultTimeoutInterval: TimeInterval = 10
 
@@ -54,7 +54,8 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
     private var lease: (any VisibilityLease)?
     private var activeAllowed: [String]?
     private var targetAllowed: [String]?
-    private var inFlight: (seq: UInt64, ticket: UInt64, allowed: [String], startedAt: TimeInterval, timedOut: Bool)?
+    private var inFlight: (seq: UInt64, ticket: UInt64, allowed: [String]?, startedAt: TimeInterval, timedOut: Bool)?
+    private var failureAfterRestore: String?
     private var attemptSeq: UInt64 = 0
     private var watchdogToken: UInt64 = 0
 
@@ -77,7 +78,7 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
 
     public func hide(running: Set<String>, hidden: Set<String>, own: String) {
         guard !own.isEmpty else {
-            failAndRelease("Tidy Bar has no bundle identity.", diagnostic: "request.missing_identity")
+            failAndRestore("Tidy Bar has no bundle identity.", diagnostic: "request.missing_identity")
             return
         }
         let allowed = NativeVisibilityPlan.allowed(running: running, hidden: hidden, own: own)
@@ -87,10 +88,10 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
             return
         }
         if let reason = backend.unavailableReason {
-            failAndRelease(reason, diagnostic: "request.unavailable")
+            failAndRestore(reason, diagnostic: "request.unavailable")
             return
         }
-        if lease != nil, state == .preparing || state == .active, targetAllowed == allowed {
+        if lease != nil, targetAllowed == allowed {
             diagnostic("request.unchanged", request: revision)
             return
         }
@@ -103,10 +104,10 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
             return
         }
 
-        // Update the existing assertion in place. Invalidating it first makes
-        // MenuBarAgent rebuild status-item scenes and stalls acknowledgement.
+        failureAfterRestore = nil
         targetAllowed = allowed
         diagnostic("request.retargeted", request: ticket)
+        if state != .active && state != .preparing { publish(.preparing) }
         if let flight = inFlight, flight.timedOut {
             diagnostic("request.queued_after_timeout", request: ticket)
         } else {
@@ -117,10 +118,28 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
     public func reveal() {
         revision &+= 1
         diagnostic("reveal.requested", request: revision)
+        restore(after: nil)
+    }
+
+    public func shutdown() {
+        revision &+= 1
         invalidateTimersAndFlight()
         targetAllowed = nil
+        failureAfterRestore = nil
         if let error = releaseCurrentLease() { publish(.failed(error)) }
         else { publish(.expanded) }
+    }
+
+    private func restore(after failure: String?) {
+        targetAllowed = nil
+        failureAfterRestore = failure
+        if let flight = inFlight, flight.allowed != nil { invalidateTimersAndFlight() }
+        if lease == nil || (inFlight == nil && activeAllowed == nil && state == .expanded) {
+            publish(failure.map(NativeVisibilityState.failed) ?? .expanded)
+            return
+        }
+        publish(.restoring)
+        pump()
     }
 
     public func timeout(ticket: UInt64) {
@@ -139,9 +158,9 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
     }
 
     private func pump() {
-        guard let lease, let target = targetAllowed, inFlight == nil else { return }
-        guard state == .preparing || state == .active else { return }
-        if activeAllowed == target {
+        guard let lease, inFlight == nil else { return }
+        let target = targetAllowed
+        if let target, activeAllowed == target {
             watchdogToken &+= 1
             if state != .active {
                 diagnostic("request.settled", request: revision)
@@ -157,7 +176,7 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
         let seq = attemptSeq
         inFlight = (seq, ticket, target, startedAt, false)
         armWatchdog(seq: seq, ticket: ticket)
-        diagnostic("request.activation_sent", request: ticket)
+        diagnostic(target == nil ? "reveal.activation_sent" : "request.activation_sent", request: ticket)
         lease.activate(allowing: target) { [weak self, weak lease] error in
             guard let self else { return }
             let elapsed = Int((self.uptime() - startedAt) * 1000)
@@ -168,6 +187,23 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
             }
             self.inFlight = nil
             self.watchdogToken &+= 1
+            if target == nil {
+                if let error {
+                    self.diagnostic("reveal.failed", request: ticket, elapsedMilliseconds: elapsed)
+                    self.targetAllowed = nil
+                    self.activeAllowed = nil
+                    self.publish(.failed(error))
+                    return
+                }
+                self.diagnostic("reveal.succeeded", request: ticket, elapsedMilliseconds: elapsed)
+                self.activeAllowed = nil
+                if self.targetAllowed != nil {
+                    self.pump()
+                } else {
+                    self.publish(self.failureAfterRestore.map(NativeVisibilityState.failed) ?? .expanded)
+                }
+                return
+            }
             guard let error else {
                 self.diagnostic("callback.succeeded", request: ticket, elapsedMilliseconds: elapsed)
                 self.activeAllowed = target
@@ -175,26 +211,32 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
                 return
             }
             self.diagnostic("callback.failed", request: ticket, elapsedMilliseconds: elapsed)
-            if self.activeAllowed != nil {
+            if self.targetAllowed == nil {
+                self.pump()
+            } else if self.activeAllowed != nil {
                 if self.targetAllowed == target { self.targetAllowed = self.activeAllowed }
                 self.pump()
             } else {
-                self.targetAllowed = nil
-                let restoreError = self.releaseCurrentLease()
-                self.publish(.failed(restoreError ?? error))
+                self.restore(after: error)
             }
         }
     }
 
     private func handleTimeout(ticket: UInt64) {
-        guard let flight = inFlight, flight.ticket == ticket, !flight.timedOut,
-              state == .preparing || state == .active else {
+        guard let flight = inFlight, flight.ticket == ticket, !flight.timedOut else {
             diagnostic("timeout.stale", request: ticket)
             return
         }
         watchdogToken &+= 1
         diagnostic("timeout.fired", request: ticket)
-        if activeAllowed != nil {
+        if flight.allowed == nil {
+            inFlight = nil
+            targetAllowed = nil
+            activeAllowed = nil
+            publish(.failed("macOS did not confirm restoration. Try Show everything again."))
+            return
+        }
+        if activeAllowed != nil, targetAllowed != nil {
             inFlight?.timedOut = true
             targetAllowed = activeAllowed
             diagnostic("request.update_reverted", request: ticket)
@@ -202,18 +244,13 @@ public struct NativeVisibilityDiagnostic: Equatable, Sendable {
         }
         inFlight = nil
         revision &+= 1
-        targetAllowed = nil
-        let restoreError = releaseCurrentLease()
-        publish(.failed(restoreError ?? "macOS did not confirm hiding. The request was cancelled; try again."))
+        restore(after: targetAllowed == nil ? failureAfterRestore : "macOS did not confirm hiding. The request was cancelled; try again.")
     }
 
-    private func failAndRelease(_ message: String, diagnostic event: String) {
+    private func failAndRestore(_ message: String, diagnostic event: String) {
         revision &+= 1
         diagnostic(event, request: revision)
-        invalidateTimersAndFlight()
-        targetAllowed = nil
-        let restoreError = releaseCurrentLease()
-        publish(.failed(restoreError ?? message))
+        restore(after: message)
     }
 
     private func armWatchdog(seq: UInt64, ticket: UInt64) {

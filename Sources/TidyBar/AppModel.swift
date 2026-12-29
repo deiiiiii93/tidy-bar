@@ -111,6 +111,7 @@ final class AppModel: ObservableObject {
         if !usesNative { return isHidden ? "Tucked away" : "Expanded" }
         switch nativeState {
         case .preparing: return "Preparing…"
+        case .restoring: return "Restoring…"
         case .active: return trialActive ? "Trial · restores after 10s" : "Native hiding active"
         case .failed: return "Needs attention"
         case .expanded: return wantsHidden ? "Waiting for selected apps" : "Expanded"
@@ -173,7 +174,13 @@ final class AppModel: ObservableObject {
 
     func toggle() { setHidden(!(usesNative ? wantsHidden : isHidden)) }
 
+    func showEverything() {
+        policy.setStaysExpanded(true)
+        setHidden(false)
+    }
+
     func setHidden(_ hidden: Bool) {
+        if hidden { policy.setStaysExpanded(false) }
         diagnostics.notice("event=intent.\(hidden ? "hide" : "reveal", privacy: .public)")
         timer?.invalidate()
         timer = nil
@@ -275,7 +282,8 @@ final class AppModel: ObservableObject {
         timer?.invalidate()
         timer = nil
         policy.configure(delay: autoHideDelay, suspended: settingsOpen)
-        guard !wantsHidden, visibilityError == nil, let ticket = policy.timerTicket else { return }
+        guard !wantsHidden, nativeState != .restoring, visibilityError == nil,
+              let ticket = policy.timerTicket else { return }
         timer = Timer.scheduledTimer(withTimeInterval: TimeInterval(autoHideDelay), repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.policy.autoHide(ticket: ticket) else { return }
@@ -293,7 +301,7 @@ final class AppModel: ObservableObject {
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         workspaceObservers.removeAll()
         wantsHidden = false
-        native.reveal()
+        native.shutdown()
     }
 
     func refreshLoginStatus() {

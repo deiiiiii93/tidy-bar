@@ -3,14 +3,14 @@ import Testing
 @testable import TidyBarCore
 
 @MainActor private final class ControlledLease: VisibilityLease {
-    var activations: [[String]] = []
+    var activations: [[String]?] = []
     var completions: [@MainActor (String?) -> Void] = []
     var releases = 0
     var releaseError: String?
-    var allowed: [String] { activations.last ?? [] }
+    var allowed: [String]? { activations.last ?? nil }
     var completion: (@MainActor (String?) -> Void)? { completions.last }
 
-    func activate(allowing: [String], completion: @escaping @MainActor (String?) -> Void) {
+    func activate(allowing: [String]?, completion: @escaping @MainActor (String?) -> Void) {
         activations.append(allowing)
         completions.append(completion)
     }
@@ -84,7 +84,7 @@ import Testing
     #expect(NativeVisibilityPlan.allowed(running: ["chosen", "keep", "tidy", ""], hidden: ["chosen", "tidy"], own: "tidy") == ["keep", "tidy"])
 }
 
-@Test @MainActor func nativeWaitsForAcknowledgementAndReleasesOnReveal() {
+@Test @MainActor func nativeWaitsForAcknowledgementAndKeepsUnrestrictedLeaseOnReveal() {
     let backend = ControlledBackend()
     let coordinator = makeCoordinator(backend)
     coordinator.hide(running: ["chosen", "keep"], hidden: ["chosen"], own: "tidy")
@@ -93,19 +93,27 @@ import Testing
     backend.leases[0].finish()
     #expect(coordinator.state == .active)
     coordinator.reveal()
+    #expect(coordinator.state == .restoring)
+    #expect(backend.leases[0].allowed == nil)
+    backend.leases[0].finish()
     #expect(coordinator.state == .expanded)
+    #expect(backend.leases[0].releases == 0)
+    coordinator.shutdown()
     #expect(backend.leases[0].releases == 1)
 }
 
-@Test @MainActor func revealCancelsPendingRequestAndRejectsLateSuccess() {
+@Test @MainActor func revealSupersedesPendingHideAndWaitsForUnrestrictedAcknowledgement() {
     let backend = ControlledBackend()
     let coordinator = makeCoordinator(backend)
     coordinator.hide(running: ["chosen", "keep"], hidden: ["chosen"], own: "tidy")
     coordinator.reveal()
-    #expect(backend.leases[0].releases == 1)
+    #expect(coordinator.state == .restoring)
+    backend.leases[0].finish(activationIndex: 0)
+    #expect(coordinator.state == .restoring)
+    #expect(backend.leases[0].allowed == nil)
     backend.leases[0].finish()
     #expect(coordinator.state == .expanded)
-    #expect(backend.leases[0].releases == 1)
+    #expect(backend.leases[0].releases == 0)
 }
 
 @Test @MainActor func timeoutUsesTenSecondWatchdogAndRejectsLateCompletion() {
@@ -118,14 +126,16 @@ import Testing
     #expect(watchdogs.scheduled.map(\.delay) == [10])
     now = 20.0
     watchdogs.fireAll()
-    if case .failed = coordinator.state {} else { Issue.record("Timeout must report failure") }
-    #expect(backend.leases[0].releases == 1)
+    #expect(coordinator.state == .restoring)
+    #expect(backend.leases[0].allowed == nil)
     now = 20.25
+    backend.leases[0].finish(activationIndex: 0)
+    #expect(coordinator.state == .restoring)
     backend.leases[0].finish()
     if case .failed = coordinator.state {} else { Issue.record("Late completion must not undo timeout") }
     #expect(recorder.events == [
         "1:request.started", "1:request.activation_sent", "1:timeout.fired",
-        "2:request.invalidating", "1:callback.stale,10250ms",
+        "2:reveal.activation_sent", "1:callback.stale,10250ms", "2:reveal.succeeded,250ms",
     ])
 }
 
@@ -166,8 +176,9 @@ import Testing
     #expect(coordinator.state == .preparing)
     #expect(watchdogs.scheduled.count == 1)
     watchdogs.fireAll()
+    backend.leases[0].finish()
     if case .failed = coordinator.state {} else { Issue.record("Pending request must still time out after unchanged refresh") }
-    #expect(backend.leases[0].releases == 1)
+    #expect(backend.leases[0].releases == 0)
 }
 
 @Test @MainActor func inventoryRefreshWithUnchangedAllowlistKeepsTheActiveLease() {
@@ -247,13 +258,15 @@ import Testing
     #expect(coordinator.state == .active)
 }
 
-@Test @MainActor func failedRefreshReleasesTheReplacement() {
+@Test @MainActor func failedHideRestoresUnrestrictedVisibility() {
     let backend = ControlledBackend()
     let coordinator = makeCoordinator(backend)
     coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
     backend.leases[0].finish("Denied by service")
+    #expect(backend.leases[0].allowed == nil)
+    backend.leases[0].finish()
     #expect(coordinator.state == .failed("Denied by service"))
-    #expect(backend.leases.allSatisfy { $0.releases == 1 })
+    #expect(backend.leases[0].releases == 0)
 }
 
 @Test @MainActor func failedUpdateKeepsConfirmedHidingActiveAndCanBeRetried() {
@@ -288,7 +301,7 @@ import Testing
     coordinator.hide(running: ["chosen", "keep", "other"], hidden: ["chosen"], own: "tidy")
     #expect(backend.leases[0].activations.count == 2)
     backend.leases[0].finish(nil, activationIndex: 1)
-    #expect(backend.leases[0].activations.last == ["keep", "other", "tidy"])
+    #expect(backend.leases[0].allowed == ["keep", "other", "tidy"])
     backend.leases[0].finish(nil, activationIndex: 2)
     #expect(coordinator.state == .active)
     #expect(backend.leases[0].releases == 0)
@@ -303,7 +316,7 @@ import Testing
     coordinator.hide(running: ["chosen", "keep", "b"], hidden: ["chosen"], own: "tidy")
     backend.leases[0].finish("Cancelled", activationIndex: 1)
     #expect(coordinator.state == .active)
-    #expect(backend.leases[0].activations.last == ["b", "keep", "tidy"])
+    #expect(backend.leases[0].allowed == ["b", "keep", "tidy"])
     backend.leases[0].finish(nil, activationIndex: 2)
     #expect(coordinator.state == .active)
     #expect(backend.leases[0].releases == 0)
@@ -314,13 +327,47 @@ import Testing
     let coordinator = makeCoordinator(backend)
     coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
     backend.leases[0].finish()
-    backend.leases[0].releaseError = "Restore failed"
     coordinator.reveal()
+    backend.leases[0].finish("Restore failed")
     #expect(coordinator.state == .failed("Restore failed"))
-    backend.leases[0].releaseError = nil
     coordinator.reveal()
+    backend.leases[0].finish()
     #expect(coordinator.state == .expanded)
-    #expect(backend.leases[0].releases == 2)
+    #expect(backend.leases[0].releases == 0)
+}
+
+@Test @MainActor func restoreTimeoutAllowsRetryAndIgnoresLateAcknowledgement() {
+    let backend = ControlledBackend()
+    let coordinator = makeCoordinator(backend)
+    coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
+    let lease = backend.leases[0]
+    lease.finish()
+    coordinator.reveal()
+    coordinator.timeout(ticket: coordinator.revision)
+    if case .failed = coordinator.state {} else { Issue.record("Restore timeout must report failure") }
+    coordinator.reveal()
+    lease.finish(activationIndex: 1)
+    #expect(coordinator.state == .restoring)
+    lease.finish()
+    #expect(coordinator.state == .expanded)
+    #expect(lease.releases == 0)
+}
+
+@Test @MainActor func hideDuringRestoreWaitsForAcknowledgementAndReusesLease() {
+    let backend = ControlledBackend()
+    let coordinator = makeCoordinator(backend)
+    coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
+    let lease = backend.leases[0]
+    lease.finish()
+    coordinator.reveal()
+    coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
+    #expect(lease.activations == [["tidy"], nil])
+    lease.finish()
+    #expect(coordinator.state == .preparing)
+    #expect(lease.activations == [["tidy"], nil, ["tidy"]])
+    lease.finish()
+    #expect(coordinator.state == .active)
+    #expect(lease.releases == 0)
 }
 
 @Test @MainActor func emptyOrOfflineSelectionsHoldNoRestriction() {
@@ -333,31 +380,34 @@ import Testing
     #expect(backend.leases.isEmpty)
 }
 
-@Test @MainActor func losingTargetsOrIdentityWhileActiveReleasesTheLease() {
+@Test @MainActor func losingTargetsOrIdentityWhileActiveRestoresVisibility() {
     let backend = ControlledBackend()
     let coordinator = makeCoordinator(backend)
     coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
     backend.leases[0].finish()
     coordinator.hide(running: ["chosen"], hidden: ["offline"], own: "tidy")
+    backend.leases[0].finish()
     #expect(coordinator.state == .expanded)
-    #expect(backend.leases[0].releases == 1)
+    #expect(backend.leases[0].allowed == nil)
 
     coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
-    backend.leases[1].finish()
+    backend.leases[0].finish()
     coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "")
+    backend.leases[0].finish()
     if case .failed = coordinator.state {} else { Issue.record("Missing identity must fail") }
-    #expect(backend.leases[1].releases == 1)
+    #expect(backend.leases[0].allowed == nil)
 }
 
-@Test @MainActor func backendBecomingUnavailableReleasesActiveLease() {
+@Test @MainActor func backendBecomingUnavailableRequestsRestoration() {
     let backend = ControlledBackend()
     let coordinator = makeCoordinator(backend)
     coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
     backend.leases[0].finish()
     backend.unavailableReason = "Interface changed"
     coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
+    backend.leases[0].finish()
     #expect(coordinator.state == .failed("Interface changed"))
-    #expect(backend.leases[0].releases == 1)
+    #expect(backend.leases[0].allowed == nil)
 }
 
 @Test @MainActor func unavailableBackendDoesNotCreateAnAssertion() {
@@ -374,16 +424,16 @@ import Testing
     let coordinator = makeCoordinator(backend)
     coordinator.onChange = { state in if state == .preparing { coordinator.reveal() } }
     coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
+    #expect(backend.leases[0].activations == [nil])
+    backend.leases[0].finish()
     #expect(coordinator.state == .expanded)
-    #expect(backend.leases[0].allowed.isEmpty)
-    #expect(backend.leases[0].releases == 1)
 }
 
-@Test @MainActor func lateCallbackFromRevealedLeaseCannotDisturbNextSession() {
+@Test @MainActor func lateCallbackFromShutdownCannotDisturbNextSession() {
     let backend = ControlledBackend()
     let coordinator = makeCoordinator(backend)
     coordinator.hide(running: ["chosen", "keep"], hidden: ["chosen"], own: "tidy")
-    coordinator.reveal()
+    coordinator.shutdown()
     coordinator.hide(running: ["chosen", "keep"], hidden: ["chosen"], own: "tidy")
     #expect(backend.leases.count == 2)
     backend.leases[0].finish()
@@ -402,7 +452,7 @@ import Testing
     coordinator.reveal()
     #expect(recorder.events == [
         "1:request.started", "1:request.activation_sent", "2:request.started",
-        "2:request.retargeted", "3:reveal.requested", "3:request.invalidating",
+        "2:request.retargeted", "3:reveal.requested", "3:reveal.activation_sent",
     ])
     coordinator.timeout(ticket: 2)
     #expect(recorder.events.last == "2:timeout.stale")
@@ -414,8 +464,9 @@ import Testing
     coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
     #expect(coordinator.state == .preparing)
     try await Task.sleep(for: .milliseconds(120))
+    backend.leases[0].finish()
     if case .failed = coordinator.state {} else { Issue.record("Default watchdog must time out an unacknowledged request") }
-    #expect(backend.leases[0].releases == 1)
+    #expect(backend.leases[0].allowed == nil)
 }
 
 @Test @MainActor func realWatchdogDoesNotFireAfterRevealOrCompletion() async throws {
@@ -423,11 +474,12 @@ import Testing
     let coordinator = NativeVisibilityCoordinator(backend: backend, timeoutInterval: 0.05)
     coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
     coordinator.reveal()
+    backend.leases[0].finish()
     coordinator.hide(running: ["chosen"], hidden: ["chosen"], own: "tidy")
-    backend.leases[1].finish()
+    backend.leases[0].finish()
     try await Task.sleep(for: .milliseconds(120))
     #expect(coordinator.state == .active)
-    #expect(backend.leases[1].releases == 0)
+    #expect(backend.leases[0].releases == 0)
 }
 
 @Test @MainActor func refreshBackToOriginalTargetWhilePreparingConvergesWithoutDuplicateWork() {
@@ -443,7 +495,7 @@ import Testing
     backend.leases[0].finish(nil, activationIndex: 1)
     // activeAllowed is now ["extra", "keep", "tidy"], so returning to the
     // confirmed original list issues one more update and then settles.
-    #expect(backend.leases[0].activations.last == original)
+    #expect(backend.leases[0].allowed == original)
     backend.leases[0].finish(nil, activationIndex: 2)
     #expect(coordinator.state == .active)
     #expect(backend.leases[0].releases == 0)

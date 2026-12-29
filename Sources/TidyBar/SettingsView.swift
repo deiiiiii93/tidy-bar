@@ -47,7 +47,10 @@ struct SettingsView: View {
                         .font(.system(size: 12)).foregroundStyle(Palette.muted)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Button(model.wantsHidden ? "Show everything" : (model.usesNative ? "Hide selected apps" : "Hide icons")) { model.toggle() }
+                        Button(model.wantsHidden ? "Show everything" : (model.usesNative ? "Hide selected apps" : "Hide icons")) {
+                            if model.wantsHidden { model.showEverything() }
+                            else { model.toggle() }
+                        }
                             .buttonStyle(.borderedProminent).tint(Palette.ink)
                             .accessibilityIdentifier("toggleVisibility")
                         if model.usesNative {
@@ -62,7 +65,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 7) {
                         Text(error).font(.caption).foregroundStyle(.red)
                             .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                        Button("Show everything") { model.setHidden(false) }
+                        Button("Show everything") { model.showEverything() }
                     }.padding(12).background(.white.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
                 }
 
@@ -184,7 +187,7 @@ struct SettingsView: View {
             }.frame(height: 190).background(Palette.paper, in: RoundedRectangle(cornerRadius: 10))
             Text("\(model.hiddenBundleIDs.count) selected · Apple system items are not selectable")
                 .font(.system(size: 10)).foregroundStyle(Palette.muted)
-            Text("Experimental: some Apple icons and Notification Center may be affected while hiding. Show everything releases the restriction.")
+            Text("Experimental: some Apple icons and Notification Center may be affected while hiding. Show everything keeps icons expanded until you hide them again.")
                 .font(.system(size: 10)).foregroundStyle(Palette.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }.padding(16).background(.white.opacity(0.82), in: RoundedRectangle(cornerRadius: 14))

@@ -56,3 +56,19 @@ import Testing
     #expect(policy.delay == 0)
     #expect(policy.timerTicket == nil)
 }
+
+@Test func explicitShowEverythingSuspendsAutoHideUntilHide() {
+    var policy = VisibilityPolicy()
+    policy.configure(delay: 10, suspended: false)
+    let oldTicket = policy.timerTicket!
+    policy.setStaysExpanded(true)
+    policy.setHidden(false)
+    policy.configure(delay: 30, suspended: false)
+    #expect(policy.timerTicket == nil)
+    let fired = policy.autoHide(ticket: oldTicket)
+    #expect(!fired)
+    policy.setStaysExpanded(false)
+    policy.setHidden(true)
+    policy.setHidden(false)
+    #expect(policy.timerTicket != nil)
+}
